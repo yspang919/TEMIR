@@ -90,6 +90,11 @@ if (biogeochem_flag) {
 # Copy configuration for prepared user-provided meteorological maps
 file.copy(from = paste0(TEMIR_dir, 'code_v', TEMIR_version, '/settings_custom_met_inputs.R'), to = sim_dir)
 
+# Copy configuration for the two-layer soil water bucket model
+if (!file.copy(from = paste0(TEMIR_dir, 'code_v', TEMIR_version, '/settings_soil_water_bucket.R'), to = sim_dir)) {
+   stop('Could not copy settings_soil_water_bucket.R into the simulation directory')
+}
+
 # Copy input script for using site observation data to drive TEMIR
 file.copy(from = paste0(TEMIR_dir, 'code_v', TEMIR_version, '/settings_1site_inputs.R'), to = sim_dir)
 

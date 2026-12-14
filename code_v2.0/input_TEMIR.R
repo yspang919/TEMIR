@@ -184,6 +184,12 @@ infer_canopy_met_flag = FALSE
 # Soil layer option for computing soil water stress: ('bulk' or 'two-layer')
 soil_layer_scheme = 'two-layer'
 
+# Soil water source for computing soil water stress: ('prescribed' or 'bucket')
+# 'prescribed': read soil wetness from meteorological maps (MERRA2/GEOS-FP) or site observations
+# 'bucket': dynamically simulate soil water content from precipitation and evapotranspiration
+#           (configure hydrological options in settings_soil_water_bucket.R)
+soil_water_model = 'prescribed'
+
 ################################################################################
 
 ### Dry deposition parameters ###
@@ -374,6 +380,13 @@ if (O3_damage_flag) {
 	output_variables = c(output_variables, 'CUO_can', 'CUO_sun', 'CUO_sha')
 }
 
+# Additional outputs for dynamic soil water bucket simulations
+if (soil_water_model == 'bucket') {
+   output_variables = c(output_variables, 'theta_top', 'theta_bot', 'theta_root',
+                        'GWETTOP', 'GWETROOT',
+                        'ET_transp', 'ET_evap', 'surf_runoff', 'deep_drain')
+}
+
 # If new variables are added, both "available_outputs_df" here and "output_assign_df" in "simulate_ij.R" have to be modified.
 # All available outputs are shown below:
 # Additional outputs shown in the section following are also available when selected scheme is active.
@@ -419,6 +432,25 @@ if (O3_damage_flag) {
       # # Partitioned sun-lit / shaded ozone uptake
       c('CUO_sun', 'mmol m^-2', 'Cumulative O3 uptake for sunlit leaves', 'PFT'),
       c('CUO_sha', 'mmol m^-2', 'Cumulative O3 uptake for shaded leaves', 'PFT')
+   )
+}
+
+# Additional soil water bucket outputs:
+if (soil_water_model == 'bucket') {
+   available_outputs_df = rbind.data.frame(
+      available_outputs_df,
+      c('theta_top', 'm^3 m^-3', 'Topsoil (0-0.05 m) volumetric water content', 'PFT'),
+      c('theta_bot', 'm^3 m^-3', 'Subsoil (0.05-1.0 m) volumetric water content', 'PFT'),
+      c('theta_root', 'm^3 m^-3', 'Root-zone (0-1.0 m) depth-weighted volumetric water content', 'PFT'),
+      c('GWETTOP', '0-1', 'Simulated topsoil relative wetness (MERRA-2 GWETTOP equivalent)', 'PFT'),
+      c('GWETROOT', '0-1', 'Simulated root-zone relative wetness (MERRA-2 GWETROOT equivalent)', 'PFT'),
+      c('soil_wetness_top_bucket', '0-1', 'Simulated topsoil relative wetness', 'PFT'),
+      c('soil_wetness_bot_bucket', '0-1', 'Simulated subsoil relative wetness', 'PFT'),
+      c('SWE', 'mm', 'Snow water equivalent', 'PFT'),
+      c('ET_transp', 'mm hr^-1', 'Canopy transpiration rate', 'PFT'),
+      c('ET_evap', 'mm hr^-1', 'Bare-soil evaporation rate', 'PFT'),
+      c('surf_runoff', 'mm hr^-1', 'Surface runoff rate', 'PFT'),
+      c('deep_drain', 'mm hr^-1', 'Subsurface drainage (deep percolation) rate', 'PFT')
    )
 }
 

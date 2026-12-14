@@ -25,6 +25,20 @@ if (file.exists('input_TEMIR_crop_extension.R')) {
     biogeochem_flag = FALSE
 }
 
+if (!exists('soil_water_model')) soil_water_model = 'prescribed'
+if (!soil_water_model %in% c('prescribed', 'bucket')) {
+    stop("Invalid soil_water_model in input_TEMIR.R: must be 'prescribed' or 'bucket'")
+}
+if (soil_water_model == 'bucket') {
+    bucket_settings_file = if (file.exists('settings_soil_water_bucket.R')) {
+        'settings_soil_water_bucket.R'
+    } else {
+        paste0(code_dir, 'settings_soil_water_bucket.R')
+    }
+    source(bucket_settings_file)
+    rm(bucket_settings_file)
+}
+
 if (met_name == 'CUSTOM') {
     source('settings_custom_met_inputs.R')
     if (!custom_wind_input %in% c('speed', 'components')) stop('Invalid custom_wind_input')
@@ -91,6 +105,11 @@ source(paste0(code_dir, 'radiative_transfer.R'))
 
 # Functions to compute photosynthesis:
 source(paste0(code_dir, 'Farquhar_Ball_Berry.R'))
+
+# Functions to simulate soil water content with a two-layer water-bucket model:
+if (soil_water_model == 'bucket') {
+   source(paste0(code_dir, 'soil_water_bucket.R'))
+}
 
 # Functions to loop simulation over longitudes and latitudes:
 # It includes a function to reshape history data into gridded format.
@@ -469,6 +488,16 @@ for (d in 1:n_day_sim) {
       
       # Load particular meteorological data if variable exists in global meteorological field:
       if (is.na(met_variable_name)) next
+      if (met_name == 'CUSTOM' && soil_water_model == 'bucket' &&
+          TEMIR_variable_name %in% c('GWETROOT', 'GWETTOP', 'PRECSNO', 'SNODP', 'EVAP', 'HFLUX', 'EFLUX', 'CLDTOT') &&
+          !met_variable_name %in% names(nc$var)) {
+         if (TEMIR_variable_name %in% c('GWETROOT', 'GWETTOP') &&
+             is.character(bucket_init_method) && bucket_init_method %in% c('MERRA2', 'map') &&
+             d == 1L && !continue_flag) {
+            stop("bucket_init_method = 'MERRA2' requires ", met_variable_name, " in Day-1 custom met file")
+         }
+         next
+      }
       assign(x = TEMIR_variable_name, value = ncvar_get(nc, met_variable_name))
       
       # Get meteorological field dimension for FLUXNET conformity:
@@ -586,6 +615,7 @@ for (d in 1:n_day_sim) {
    # ozone carryover or the 10-day temperature history when those apply.
    reads_checkpoint = (biogeochem_flag && (d > 1L || continue_flag)) ||
                       (O3_damage_flag && (d > 1L || continue_flag)) ||
+                      (soil_water_model == 'bucket' && (d > 1L || continue_flag)) ||
                       d > 10L || continue_flag
    if (!single_site_flag && reads_checkpoint && length(ij) > 0L) {
       previous_date = to.yyyymmdd(from.yyyymmdd(current_date) - 24)

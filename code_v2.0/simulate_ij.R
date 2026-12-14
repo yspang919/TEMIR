@@ -16,6 +16,9 @@ f_simulate_ij = function(IJ) {
     # It requires variables and parameters defined in the global environment.
     # When the list of c(i, j) is defined, oceanic and permanently glacial grid cells are already excluded.
     
+    # Track whether dynamic two-layer soil water bucket simulation is active:
+    bucket_active_flag = exists('soil_water_model') && identical(soil_water_model, 'bucket')
+
     # Redefine new history outputs within function:
     for (ivar in seq_along(var_name$variable_name)) {
         current_var = var_name$variable_name[ivar]
@@ -152,6 +155,117 @@ f_simulate_ij = function(IJ) {
     # Other model parameters:
     met_cond_flag = TRUE
     colimit_flag = TRUE
+
+    # Initialize two-layer soil water bucket parameters and prior-day checkpoints:
+    if (bucket_active_flag) {
+        dz_top_mm_bucket = (if (exists('z1_TEMIR')) z1_TEMIR else 0.05) * 1000
+        dz_bot_mm_bucket = ((if (exists('z2_TEMIR')) z2_TEMIR else 1.0) -
+                            (if (exists('z1_TEMIR')) z1_TEMIR else 0.05)) * 1000
+        cell_bucket_soil_params = f_bucket_soil_params(
+            theta_sat_top = theta_sat_top, psi_sat_top = psi_sat_top, b_psi_top = b_psi_top,
+            theta_sat_bot = theta_sat_bottom, psi_sat_bot = psi_sat_bottom, b_psi_bot = b_psi_bottom,
+            theta_sat_bulk = theta_sat,
+            dz_top_mm = dz_top_mm_bucket, dz_bot_mm = dz_bot_mm_bucket,
+            psi_fc_mm = if (exists('bucket_psi_fc_mm')) bucket_psi_fc_mm else -3365,
+            psi_wp_mm = if (exists('bucket_psi_wp_mm')) bucket_psi_wp_mm else -153000,
+            CN2_override = if (exists('bucket_CN2_override')) bucket_CN2_override else NA_real_,
+            drain_frac_hr_override = if (exists('bucket_drain_frac_hr')) bucket_drain_frac_hr else NA_real_
+        )
+
+        bucket_nat_state_prev = NULL
+        bucket_nat_ET_prev_day = NULL
+        bucket_crop_state_prev = vector('list', length(pftname))
+        bucket_nat_state_next = NULL
+        bucket_nat_ET_next_day = NULL
+        bucket_crop_state_next = vector('list', length(pftname))
+
+        if (d > 1 || continue_flag) {
+            prev_date_bucket = to.yyyymmdd(from.yyyymmdd(current_date) - 24)
+            ckpt_prefix = if (exists('simulation_dir') && nzchar(simulation_dir)) simulation_dir else ''
+            bucket_ckpt_file = paste0(ckpt_prefix, 'temp_data/temp_', as.character(prev_date_bucket),
+                                      '/temp_i', i_str, '_j', j_str, '.RData')
+            bucket_ckpt_env = new.env(parent = emptyenv())
+            load(bucket_ckpt_file, envir = bucket_ckpt_env)
+            if (exists('bucket_nat_state_lasthd_ijd', envir = bucket_ckpt_env, inherits = FALSE)) {
+                bucket_nat_state_prev = bucket_ckpt_env$bucket_nat_state_lasthd_ijd
+            }
+            if (exists('bucket_nat_ET_day_lasthd_ijd', envir = bucket_ckpt_env, inherits = FALSE)) {
+                bucket_nat_ET_prev_day = bucket_ckpt_env$bucket_nat_ET_day_lasthd_ijd
+            }
+            if (exists('bucket_crop_state_PFT_lasthd_ijd', envir = bucket_ckpt_env, inherits = FALSE) &&
+                !is.null(bucket_ckpt_env$bucket_crop_state_PFT_lasthd_ijd)) {
+                prev_list = bucket_ckpt_env$bucket_crop_state_PFT_lasthd_ijd
+                n_copy = min(length(prev_list), length(bucket_crop_state_prev))
+                if (n_copy > 0L) bucket_crop_state_prev[seq_len(n_copy)] = prev_list[seq_len(n_copy)]
+            }
+            rm(bucket_ckpt_env, prev_date_bucket, ckpt_prefix, bucket_ckpt_file)
+        }
+
+        use_site_gauge_precip = single_site_flag && use_site_obs_flag &&
+            (FLUXNET_flag || (using_site_met_flag &&
+                              exists('replaced_map_precip_flag') && replaced_map_precip_flag))
+        n_step_day = 24 / dt_hr
+        cell_prec_tot_vec = as.numeric(PRECTOT[i, j, seq_len(n_step_day)])
+        cell_prec_sno_vec = if (!use_site_gauge_precip && exists('PRECSNO')) {
+            as.numeric(PRECSNO[i, j, seq_len(n_step_day)])
+        } else {
+            rep(NA_real_, n_step_day)
+        }
+        cell_T2m_vec = as.numeric(T2M[i, j, seq_len(n_step_day)])
+        bucket_snow_on = if (exists('bucket_snow_flag')) bucket_snow_flag else TRUE
+        bucket_melt_fac = if (exists('bucket_snow_melt_factor')) bucket_snow_melt_factor else 3.5
+        bucket_init_opt = if (exists('bucket_init_method')) bucket_init_method else 'fc'
+        bucket_ro_opt = if (exists('bucket_runoff_method')) bucket_runoff_method else 'SCS_CN'
+        gwettop_init = if (exists('GWETTOP')) GWETTOP[i, j, 1] else NA_real_
+        gwetroot_init = if (exists('GWETROOT')) GWETROOT[i, j, 1] else NA_real_
+
+        candidate_nat_ipfts = Filter(
+            function(p) f_bucket_column_type(p, pftnum, PFT_df, irrigated) == 'shared_natural',
+            sim_PFT + 1
+        )
+        active_nat_ipfts = integer()
+        nat_rec = list()
+        if (length(candidate_nat_ipfts) > 0L) {
+            bucket_nat_state_start = if (!is.null(bucket_nat_state_prev)) {
+                bucket_nat_state_prev
+            } else {
+                f_bucket_init_state(cell_bucket_soil_params, init_method = bucket_init_opt,
+                                    gwettop = gwettop_init, gwetroot = gwetroot_init)
+            }
+            nat_w_in_day = f_bucket_estimate_daily_water_in(
+                prec_tot_vec = cell_prec_tot_vec, prec_sno_vec = cell_prec_sno_vec,
+                T_2m_vec = cell_T2m_vec, SWE_init = bucket_nat_state_start$SWE,
+                dt = dt, snow_flag = bucket_snow_on, snow_melt_factor = bucket_melt_fac
+            )
+            nat_f_ro_day = f_bucket_daily_runoff_frac(
+                P_liq_day_mm = nat_w_in_day, theta_top = bucket_nat_state_start$theta_top,
+                soil_params = cell_bucket_soil_params, runoff_method = bucket_ro_opt
+            )
+            if (length(candidate_nat_ipfts) >= 2L) {
+                nat_preview_states = vector('list', n_step_day)
+                preview_cur = bucket_nat_state_start
+                for (hh in seq_len(n_step_day)) {
+                    if (!is.null(bucket_nat_ET_prev_day) && hh > 1L) {
+                        preview_cur$T1_prev = bucket_nat_ET_prev_day$T1[hh - 1L]
+                        preview_cur$T2_prev = bucket_nat_ET_prev_day$T2[hh - 1L]
+                        preview_cur$E_prev = bucket_nat_ET_prev_day$E[hh - 1L]
+                    }
+                    p_step = f_bucket_step(
+                        state = preview_cur,
+                        prec_tot_kgm2s = cell_prec_tot_vec[hh],
+                        prec_sno_kgm2s = cell_prec_sno_vec[hh],
+                        T_2m = cell_T2m_vec[hh], dt = dt,
+                        runoff_frac_day = nat_f_ro_day,
+                        soil_params = cell_bucket_soil_params,
+                        snow_flag = bucket_snow_on, snow_melt_factor = bucket_melt_fac
+                    )
+                    preview_cur = p_step$state
+                    nat_preview_states[[hh]] = preview_cur
+                }
+                rm(preview_cur, p_step, hh)
+            }
+        }
+    }
     
     #############################################################################
     
@@ -422,6 +536,45 @@ f_simulate_ij = function(IJ) {
                     GDD10 = GDD10_map[i,j]
                 }
             }
+
+            # Prepare soil water bucket column state for this PFT:
+            if (bucket_active_flag) {
+                pft_bucket_col_type = f_bucket_column_type(ipft, pftnum, PFT_df, irrigated)
+                if (pft_bucket_col_type == 'isolated_crop') {
+                    pft_bucket_state = if (!is.null(bucket_crop_state_prev[[ipft]])) {
+                        bucket_crop_state_prev[[ipft]]
+                    } else {
+                        f_bucket_init_state(cell_bucket_soil_params, init_method = bucket_init_opt,
+                                            gwettop = gwettop_init, gwetroot = gwetroot_init)
+                    }
+                    crop_w_in_day = f_bucket_estimate_daily_water_in(
+                        prec_tot_vec = cell_prec_tot_vec, prec_sno_vec = cell_prec_sno_vec,
+                        T_2m_vec = cell_T2m_vec, SWE_init = pft_bucket_state$SWE,
+                        dt = dt, snow_flag = bucket_snow_on, snow_melt_factor = bucket_melt_fac
+                    )
+                    pft_f_ro_day = f_bucket_daily_runoff_frac(
+                        P_liq_day_mm = crop_w_in_day, theta_top = pft_bucket_state$theta_top,
+                        soil_params = cell_bucket_soil_params, runoff_method = bucket_ro_opt
+                    )
+                } else if (pft_bucket_col_type == 'shared_natural') {
+                    active_nat_ipfts = c(active_nat_ipfts, ipft)
+                    if (length(candidate_nat_ipfts) == 1L) {
+                        pft_bucket_state = bucket_nat_state_start
+                        pft_f_ro_day = nat_f_ro_day
+                    } else {
+                        n_hr_rec = 24 / dt_hr
+                        pft_nat_rec = list(
+                            g_can = numeric(n_hr_rec), g_ah = numeric(n_hr_rec),
+                            LAI = numeric(n_hr_rec), SAI = numeric(n_hr_rec),
+                            swr = numeric(n_hr_rec), T_a = numeric(n_hr_rec),
+                            e_a = numeric(n_hr_rec), P_atm = numeric(n_hr_rec),
+                            rho_atm = numeric(n_hr_rec), cldtot = rep(NA_real_, n_hr_rec),
+                            albedo = numeric(n_hr_rec),
+                            w1 = numeric(n_hr_rec), w2 = numeric(n_hr_rec)
+                        )
+                    }
+                }
+            }
             
             #######################################################################
             
@@ -465,9 +618,9 @@ f_simulate_ij = function(IJ) {
                 # Micrometeorological variables:
                 
                 # Sensible heat flux (W m^-2):
-                H_sen = HFLUX[i,j,h]
+                H_sen = if (exists('HFLUX')) HFLUX[i,j,h] else 0
                 # Evapotranspiration flux (kg m^-2 s^-1):
-                ET = EVAP[i,j,h]
+                ET = if (exists('EVAP')) EVAP[i,j,h] else 0
                 # Characteristic velocity scale or friction velocity (m s^-1):
                 u_star = USTAR[i,j,h]
                 # Grid-level surface roughness for momentum (m):
@@ -501,17 +654,18 @@ f_simulate_ij = function(IJ) {
                     if (FLUXNET_flag) {prec_liq = 0} else {prec_liq = PRECTOT[i,j,h]}
                 } else {
                     # Derived from met. field
-                    prec_liq = PRECTOT[i,j,h] - PRECSNO[i,j,h]
+                    prec_sno_cur = if (exists('PRECSNO') && is.finite(PRECSNO[i,j,h])) PRECSNO[i,j,h] else 0
+                    prec_liq = PRECTOT[i,j,h] - prec_sno_cur
                 }
                 
                 if (single_site_flag && use_site_obs_flag && FLUXNET_flag) {
                     d_snow = 0
                 } else {
-                    d_snow = SNODP[i,j,h]
+                    d_snow = if (exists('SNODP')) SNODP[i,j,h] else 0
                 }
                 
                 # Latent heat (W m^-2):
-                L_latent = EFLUX[i,j,h]
+                L_latent = if (exists('EFLUX')) EFLUX[i,j,h] else 0
                 
                 # Atmospheric scale height (m):
                 Z_scale = R_da*(T_2m + 0.0065*(Z_surf + Z_disp + Z_0m + 2)/2)/g_E
@@ -754,42 +908,115 @@ f_simulate_ij = function(IJ) {
                 # Wind speed incident on leaf (equivalent to "u_star") (m s^-1):
                 u_leaf = u_star
                 
-                if (single_site_flag && use_site_obs_flag && 
-                    (FLUXNET_flag || (using_site_met_flag && (replaced_map_GWETBULK_flag || (replaced_map_GWETTOP_flag && replaced_map_GWETROOT_flag))))) {
-            
-                    # Site-measured soil wetness data
-                    if (FLUXNET_flag) {
-                        soil_wetness_top = GWETTOP[i,j,h] / theta_sat_top / 100
-                    } else if (replaced_map_GWETBULK_flag) {
-                        # 1 layer of available SWC measurements
-                        soil_wetness_top = GWETBULK[h] / theta_sat
-                    } else if (replaced_map_GWETTOP_flag && replaced_map_GWETROOT_flag) {
-                        # 2 layers of available SWC measurements
-                        soil_wetness_top = GWETTOP[i,j,h] / theta_sat_top
-                        soil_wetness_root = GWETROOT[i,j,h] / theta_sat_bottom
+                bucket_theta_top_cur = NA_real_
+                bucket_theta_bot_cur = NA_real_
+                bucket_theta_root_cur = NA_real_
+                bucket_sw_top_cur = NA_real_
+                bucket_sw_bot_cur = NA_real_
+                bucket_sw_root_cur = NA_real_
+                bucket_SWE_cur = NA_real_
+                bucket_ET_transp_cur = NA_real_
+                bucket_ET_evap_cur = NA_real_
+                bucket_surf_runoff_cur = NA_real_
+                bucket_deep_drain_cur = NA_real_
+
+                if (bucket_active_flag) {
+                    if (pft_bucket_col_type == 'irrigated_skip') {
+                        # Skip hydrology calculation for irrigated PFTs (beta_t = 1);
+                        # retain a nominal moist topsoil value solely for ground PAR albedo.
+                        soil_wetness_top = if (exists('GWETTOP') && is.finite(GWETTOP[i,j,h])) GWETTOP[i,j,h] else 0.75
+                        soil_wetness_bottom = soil_wetness_top
+                        soil_wetness_root = soil_wetness_top
+                        theta_wtop = theta_sat_top * soil_wetness_top
+                    } else if (pft_bucket_col_type == 'isolated_crop' ||
+                               (pft_bucket_col_type == 'shared_natural' && length(candidate_nat_ipfts) == 1L)) {
+                        b_step = f_bucket_step(
+                            state = pft_bucket_state,
+                            prec_tot_kgm2s = cell_prec_tot_vec[h],
+                            prec_sno_kgm2s = cell_prec_sno_vec[h],
+                            T_2m = T_2m, dt = dt,
+                            runoff_frac_day = pft_f_ro_day,
+                            soil_params = cell_bucket_soil_params,
+                            snow_flag = bucket_snow_on,
+                            snow_melt_factor = bucket_melt_fac
+                        )
+                        pft_bucket_state = b_step$state
+                        b_wilt = f_bucket_wilt_factors(
+                            theta_top = pft_bucket_state$theta_top,
+                            theta_bot = pft_bucket_state$theta_bot,
+                            soil_params = cell_bucket_soil_params,
+                            psi_c = psi_c, psi_o = psi_o,
+                            root_frac_in_top = root_frac_in_top
+                        )
+                        soil_wetness_top = b_wilt$soil_wetness_top
+                        soil_wetness_bottom = b_wilt$soil_wetness_bottom
+                        soil_wetness_root = b_wilt$soil_wetness_root
+                        theta_wtop = pft_bucket_state$theta_top
+
+                        bucket_theta_top_cur = pft_bucket_state$theta_top
+                        bucket_theta_bot_cur = pft_bucket_state$theta_bot
+                        bucket_theta_root_cur = (pft_bucket_state$theta_top * cell_bucket_soil_params$top$dz_mm +
+                                                 pft_bucket_state$theta_bot * cell_bucket_soil_params$bot$dz_mm) /
+                                                cell_bucket_soil_params$dz_tot_mm
+                        bucket_sw_top_cur = soil_wetness_top
+                        bucket_sw_bot_cur = soil_wetness_bottom
+                        bucket_sw_root_cur = soil_wetness_root
+                        bucket_SWE_cur = pft_bucket_state$SWE
+                        bucket_surf_runoff_cur = b_step$Q_surf_mm / dt_hr
+                        bucket_deep_drain_cur = b_step$D2_mm / dt_hr
+                    } else {
+                        # Multi-PFT shared natural soil column: read order-independent preview state
+                        preview_s = nat_preview_states[[h]]
+                        b_wilt = f_bucket_wilt_factors(
+                            theta_top = preview_s$theta_top,
+                            theta_bot = preview_s$theta_bot,
+                            soil_params = cell_bucket_soil_params,
+                            psi_c = psi_c, psi_o = psi_o,
+                            root_frac_in_top = root_frac_in_top
+                        )
+                        soil_wetness_top = b_wilt$soil_wetness_top
+                        soil_wetness_bottom = b_wilt$soil_wetness_bottom
+                        soil_wetness_root = b_wilt$soil_wetness_root
+                        theta_wtop = preview_s$theta_top
                     }
                 } else {
-                    # Soil wetness data from MERRA2/GEOS-FP maps
-                    # Soil wetness for root zone (0-1):
-                    soil_wetness_root = GWETROOT[i,j,h]
-                    # Soil wetness for top soil (0-1):
-                    soil_wetness_top =  GWETTOP[i,j,h]
-                    # Soil wetness for bottom soil layer (0-1):
-                    # Since GWETTOP and GWETROOT overlaps, in order to obtain wetness of bottom layer, the wetness of top layer is removed from GWETROOT here. 0.05 and 0.95 are the depths of top and bottom layers, respectively. Volumetric soil moisture is 
-                    # theta_w = theta_sat*soil_wetness
-                    # theta_w_top = theta_sat_top*soil_wetness_top 
-                    # theta_w_bottom = (theta_w - theta_w_top*0.05)/0.95
-                    soil_wetness_bottom = (theta_sat*soil_wetness_root - theta_sat_top*soil_wetness_top*0.05)/0.95 / theta_sat_bottom 
-                    # Soil volumetric water content for top soil (0-1):
-                    # ... (Ma, Sep 2019)
-                    # theta_wtop = theta_sat*soil_wetness_top
-                    theta_wtop = theta_sat_top*soil_wetness_top
+                    if (single_site_flag && use_site_obs_flag && 
+                        (FLUXNET_flag || (using_site_met_flag && (replaced_map_GWETBULK_flag || (replaced_map_GWETTOP_flag && replaced_map_GWETROOT_flag))))) {
+                
+                        # Site-measured soil wetness data
+                        if (FLUXNET_flag) {
+                            soil_wetness_top = GWETTOP[i,j,h] / theta_sat_top / 100
+                        } else if (replaced_map_GWETBULK_flag) {
+                            # 1 layer of available SWC measurements
+                            soil_wetness_top = GWETBULK[h] / theta_sat
+                        } else if (replaced_map_GWETTOP_flag && replaced_map_GWETROOT_flag) {
+                            # 2 layers of available SWC measurements
+                            soil_wetness_top = GWETTOP[i,j,h] / theta_sat_top
+                            soil_wetness_root = GWETROOT[i,j,h] / theta_sat_bottom
+                        }
+                    } else {
+                        # Soil wetness data from MERRA2/GEOS-FP maps
+                        # Soil wetness for root zone (0-1):
+                        soil_wetness_root = GWETROOT[i,j,h]
+                        # Soil wetness for top soil (0-1):
+                        soil_wetness_top =  GWETTOP[i,j,h]
+                        # Soil wetness for bottom soil layer (0-1):
+                        # Since GWETTOP and GWETROOT overlaps, in order to obtain wetness of bottom layer, the wetness of top layer is removed from GWETROOT here. 0.05 and 0.95 are the depths of top and bottom layers, respectively. Volumetric soil moisture is 
+                        # theta_w = theta_sat*soil_wetness
+                        # theta_w_top = theta_sat_top*soil_wetness_top 
+                        # theta_w_bottom = (theta_w - theta_w_top*0.05)/0.95
+                        soil_wetness_bottom = (theta_sat*soil_wetness_root - theta_sat_top*soil_wetness_top*0.05)/0.95 / theta_sat_bottom 
+                        # Soil volumetric water content for top soil (0-1):
+                        # ... (Ma, Sep 2019)
+                        # theta_wtop = theta_sat*soil_wetness_top
+                        theta_wtop = theta_sat_top*soil_wetness_top
+                    }
+                    
+                    theta_wtop = theta_sat*soil_wetness_top
                 }
                 
-                theta_wtop = theta_sat*soil_wetness_top
-                
                 # Cloud fraction (0-1):
-                cldtot = CLDTOT[i,j,h]
+                cldtot = if (exists('CLDTOT')) CLDTOT[i,j,h] else NA_real_
                 
                 # Soil temperature of different layers
                 if (biogeochem_flag) {
@@ -977,6 +1204,17 @@ f_simulate_ij = function(IJ) {
                                                           'irrigated_soybean'))) {
                     # No water stress for irrigated PFTs.
                     beta_t = 1
+                } else if (bucket_active_flag) {
+                    beta_t = f_water_stress(soil_wetness = soil_wetness_root,
+                                            soil_wetness_bottom = soil_wetness_bottom,
+                                            soil_wetness_top = soil_wetness_top,
+                                            root_frac_in_top = root_frac_in_top,
+                                            theta_w = NULL, theta_sat = theta_sat,
+                                            psi_sat = psi_sat, b_psi = b_psi,
+                                            psi_c = psi_c, psi_o = psi_o,
+                                            psi_sat_top = psi_sat_top, b_psi_top = b_psi_top,
+                                            psi_sat_bottom = psi_sat_bottom, b_psi_bottom = b_psi_bottom,
+                                            multilayer = soil_layer_scheme)
                 } else {
                     # theta_sat_bulk; theta_sat_bulk_top; theta_sat_bottom
                     # b_psi_bulk; b_psi_bulk_top: b_psi_bulk_bottom
@@ -1067,6 +1305,49 @@ f_simulate_ij = function(IJ) {
                 PAR_tot = phi_sun * LAI_sun + phi_sha * LAI_sha
                 # Canopy-integrated stomatal resistance (s m^-1):
                 R_s = min(c(1/(canopy_photosyn$g_s * (LAI_sun + LAI_sha)), 1e7), na.rm = TRUE)
+
+                # Compute evapotranspiration fluxes for the dynamic soil water bucket:
+                if (bucket_active_flag && pft_bucket_col_type != 'irrigated_skip') {
+                    alb_bucket = if (exists('surf_alb_beam') && is.finite(surf_alb_beam) && surf_alb_beam > 0) {
+                        f_bucket_clamp(1.5 * surf_alb_beam, 0.10, 0.40)
+                    } else {
+                        0.23
+                    }
+                    if (pft_bucket_col_type == 'isolated_crop' ||
+                        (pft_bucket_col_type == 'shared_natural' && length(candidate_nat_ipfts) == 1L)) {
+                        b_et = f_bucket_ET(
+                            g_can = canopy_photosyn$g_can, g_ah = g_ah,
+                            LAI = LAI, SAI = SAI,
+                            swgdn = swr, T_a = T_a, e_a = e_a,
+                            P_atm = P_atm, rho_atm = rho_atm,
+                            cldtot = cldtot, albedo = alb_bucket,
+                            theta_top = pft_bucket_state$theta_top,
+                            SWE_mm = pft_bucket_state$SWE,
+                            root_frac_top = root_frac_in_top,
+                            wilt_top = b_wilt$wilt_top, wilt_bot = b_wilt$wilt_bot,
+                            soil_params = cell_bucket_soil_params, dt = dt
+                        )
+                        pft_bucket_state$T1_prev = b_et$T1_mm
+                        pft_bucket_state$T2_prev = b_et$T2_mm
+                        pft_bucket_state$E_prev = b_et$E_soil_mm
+                        bucket_ET_transp_cur = b_et$T_tot_mm / dt_hr
+                        bucket_ET_evap_cur = b_et$E_soil_mm / dt_hr
+                    } else {
+                        pft_nat_rec$g_can[h] = canopy_photosyn$g_can
+                        pft_nat_rec$g_ah[h] = g_ah
+                        pft_nat_rec$LAI[h] = LAI
+                        pft_nat_rec$SAI[h] = SAI
+                        pft_nat_rec$swr[h] = swr
+                        pft_nat_rec$T_a[h] = T_a
+                        pft_nat_rec$e_a[h] = e_a
+                        pft_nat_rec$P_atm[h] = P_atm
+                        pft_nat_rec$rho_atm[h] = rho_atm
+                        pft_nat_rec$cldtot[h] = cldtot
+                        pft_nat_rec$albedo[h] = alb_bucket
+                        pft_nat_rec$w1[h] = root_frac_in_top * b_wilt$wilt_top
+                        pft_nat_rec$w2[h] = (1.0 - root_frac_in_top) * b_wilt$wilt_bot
+                    }
+                }
                 
                 # Calculate dry deposition velocity (now ONLY for ozone):
                 if (!is.null(drydep_scheme)) {
@@ -1376,8 +1657,20 @@ f_simulate_ij = function(IJ) {
                     c('I_diff_sha_PFT_hist_ijd', 'I_diff_sha'),
                     c('surf_alb_beam_PFT_hist_ijd', 'surf_alb_beam'),
                     c('surf_alb_diff_PFT_hist_ijd', 'surf_alb_diff'),
-                    # Water stress variables:
+                    # Water stress and dynamic soil water bucket variables:
                     c('beta_t_PFT_hist_ijd', 'beta_t'),
+                    c('theta_top_PFT_hist_ijd', 'bucket_theta_top_cur'),
+                    c('theta_bot_PFT_hist_ijd', 'bucket_theta_bot_cur'),
+                    c('theta_root_PFT_hist_ijd', 'bucket_theta_root_cur'),
+                    c('GWETTOP_PFT_hist_ijd', 'bucket_sw_top_cur'),
+                    c('GWETROOT_PFT_hist_ijd', 'bucket_sw_root_cur'),
+                    c('soil_wetness_top_bucket_PFT_hist_ijd', 'bucket_sw_top_cur'),
+                    c('soil_wetness_bot_bucket_PFT_hist_ijd', 'bucket_sw_bot_cur'),
+                    c('SWE_PFT_hist_ijd', 'bucket_SWE_cur'),
+                    c('ET_transp_PFT_hist_ijd', 'bucket_ET_transp_cur'),
+                    c('ET_evap_PFT_hist_ijd', 'bucket_ET_evap_cur'),
+                    c('surf_runoff_PFT_hist_ijd', 'bucket_surf_runoff_cur'),
+                    c('deep_drain_PFT_hist_ijd', 'bucket_deep_drain_cur'),
                     # Variables related to dry deposition:
                     c('v_d_PFT_hist_ijd', 'v_d$v_d'),
                     c('r_a_PFT_hist_ijd', 'v_d$r_a'),
@@ -1550,8 +1843,109 @@ f_simulate_ij = function(IJ) {
                     rm(out_var, current_assign, BGC_temp_var_vec)
                 }
             } # End of simulation for a hour.
+            if (bucket_active_flag) {
+                if (pft_bucket_col_type == 'isolated_crop') {
+                    bucket_crop_state_next[[ipft]] = pft_bucket_state
+                } else if (pft_bucket_col_type == 'shared_natural') {
+                    if (length(candidate_nat_ipfts) == 1L) {
+                        bucket_nat_state_next = pft_bucket_state
+                    } else {
+                        nat_rec[[as.character(ipft)]] = pft_nat_rec
+                    }
+                }
+            }
         }  # else (!low_PFT_frac)
     } # End of simulation for a PFT.
+
+    # Update shared natural soil column across multiple active natural PFTs using
+    # fraction-weighted average canopy conductance, LAI, SAI, and root water uptake:
+    if (bucket_active_flag && length(candidate_nat_ipfts) >= 2L && length(active_nat_ipfts) > 0L) {
+        nat_fracs = pmax(0.0, PFT_frac[i, j, active_nat_ipfts])
+        nat_weights = if (sum(nat_fracs) > 0) {
+            nat_fracs / sum(nat_fracs)
+        } else {
+            rep(1.0 / length(active_nat_ipfts), length(active_nat_ipfts))
+        }
+        n_hr_nat = 24 / dt_hr
+        nat_state_cur = bucket_nat_state_start
+        nat_ET_day = list(T1 = numeric(n_hr_nat), T2 = numeric(n_hr_nat), E = numeric(n_hr_nat))
+        ref_rec = nat_rec[[as.character(active_nat_ipfts[1L])]]
+
+        for (hh in seq_len(n_hr_nat)) {
+            b_step = f_bucket_step(
+                state = nat_state_cur,
+                prec_tot_kgm2s = cell_prec_tot_vec[hh],
+                prec_sno_kgm2s = cell_prec_sno_vec[hh],
+                T_2m = cell_T2m_vec[hh], dt = dt,
+                runoff_frac_day = nat_f_ro_day,
+                soil_params = cell_bucket_soil_params,
+                snow_flag = bucket_snow_on, snow_melt_factor = bucket_melt_fac
+            )
+            nat_state_cur = b_step$state
+
+            g_can_bar = sum(vapply(seq_along(active_nat_ipfts), function(k) {
+                nat_weights[k] * nat_rec[[as.character(active_nat_ipfts[k])]]$g_can[hh]
+            }, numeric(1)))
+            LAI_bar = sum(vapply(seq_along(active_nat_ipfts), function(k) {
+                nat_weights[k] * nat_rec[[as.character(active_nat_ipfts[k])]]$LAI[hh]
+            }, numeric(1)))
+            SAI_bar = sum(vapply(seq_along(active_nat_ipfts), function(k) {
+                nat_weights[k] * nat_rec[[as.character(active_nat_ipfts[k])]]$SAI[hh]
+            }, numeric(1)))
+            albedo_bar = sum(vapply(seq_along(active_nat_ipfts), function(k) {
+                nat_weights[k] * nat_rec[[as.character(active_nat_ipfts[k])]]$albedo[hh]
+            }, numeric(1)))
+            w1_bar = sum(vapply(seq_along(active_nat_ipfts), function(k) {
+                nat_weights[k] * nat_rec[[as.character(active_nat_ipfts[k])]]$w1[hh]
+            }, numeric(1)))
+            w2_bar = sum(vapply(seq_along(active_nat_ipfts), function(k) {
+                nat_weights[k] * nat_rec[[as.character(active_nat_ipfts[k])]]$w2[hh]
+            }, numeric(1)))
+
+            b_et = f_bucket_ET(
+                g_can = g_can_bar, g_ah = ref_rec$g_ah[hh],
+                LAI = LAI_bar, SAI = SAI_bar,
+                swgdn = ref_rec$swr[hh], T_a = ref_rec$T_a[hh], e_a = ref_rec$e_a[hh],
+                P_atm = ref_rec$P_atm[hh], rho_atm = ref_rec$rho_atm[hh],
+                cldtot = ref_rec$cldtot[hh], albedo = albedo_bar,
+                theta_top = nat_state_cur$theta_top, SWE_mm = nat_state_cur$SWE,
+                soil_params = cell_bucket_soil_params, dt = dt,
+                w_root1_override = w1_bar, w_root2_override = w2_bar
+            )
+            nat_state_cur$T1_prev = b_et$T1_mm
+            nat_state_cur$T2_prev = b_et$T2_mm
+            nat_state_cur$E_prev = b_et$E_soil_mm
+            nat_ET_day$T1[hh] = b_et$T1_mm
+            nat_ET_day$T2[hh] = b_et$T2_mm
+            nat_ET_day$E[hh] = b_et$E_soil_mm
+
+            nat_theta_root_hh = (nat_state_cur$theta_top * cell_bucket_soil_params$top$dz_mm +
+                                 nat_state_cur$theta_bot * cell_bucket_soil_params$bot$dz_mm) /
+                                cell_bucket_soil_params$dz_tot_mm
+            nat_sw_top_hh = nat_state_cur$theta_top / cell_bucket_soil_params$top$theta_sat
+            nat_sw_bot_hh = nat_state_cur$theta_bot / cell_bucket_soil_params$bot$theta_sat
+            nat_sw_root_hh = nat_theta_root_hh / cell_bucket_soil_params$theta_sat_bulk
+
+            if (exists('theta_top_PFT_hist_ijd')) theta_top_PFT_hist_ijd[active_nat_ipfts, hh] = nat_state_cur$theta_top
+            if (exists('theta_bot_PFT_hist_ijd')) theta_bot_PFT_hist_ijd[active_nat_ipfts, hh] = nat_state_cur$theta_bot
+            if (exists('theta_root_PFT_hist_ijd')) theta_root_PFT_hist_ijd[active_nat_ipfts, hh] = nat_theta_root_hh
+            if (exists('GWETTOP_PFT_hist_ijd')) GWETTOP_PFT_hist_ijd[active_nat_ipfts, hh] = nat_sw_top_hh
+            if (exists('GWETROOT_PFT_hist_ijd')) GWETROOT_PFT_hist_ijd[active_nat_ipfts, hh] = nat_sw_root_hh
+            if (exists('soil_wetness_top_bucket_PFT_hist_ijd')) {
+                soil_wetness_top_bucket_PFT_hist_ijd[active_nat_ipfts, hh] = nat_sw_top_hh
+            }
+            if (exists('soil_wetness_bot_bucket_PFT_hist_ijd')) {
+                soil_wetness_bot_bucket_PFT_hist_ijd[active_nat_ipfts, hh] = nat_sw_bot_hh
+            }
+            if (exists('SWE_PFT_hist_ijd')) SWE_PFT_hist_ijd[active_nat_ipfts, hh] = nat_state_cur$SWE
+            if (exists('ET_transp_PFT_hist_ijd')) ET_transp_PFT_hist_ijd[active_nat_ipfts, hh] = b_et$T_tot_mm / dt_hr
+            if (exists('ET_evap_PFT_hist_ijd')) ET_evap_PFT_hist_ijd[active_nat_ipfts, hh] = b_et$E_soil_mm / dt_hr
+            if (exists('surf_runoff_PFT_hist_ijd')) surf_runoff_PFT_hist_ijd[active_nat_ipfts, hh] = b_step$Q_surf_mm / dt_hr
+            if (exists('deep_drain_PFT_hist_ijd')) deep_drain_PFT_hist_ijd[active_nat_ipfts, hh] = b_step$D2_mm / dt_hr
+        }
+        bucket_nat_state_next = nat_state_cur
+        bucket_nat_ET_next_day = nat_ET_day
+    }
     
     # End of simulation for all PFTs for a single lon/lat.
     success = TRUE
@@ -1564,6 +1958,11 @@ f_simulate_ij = function(IJ) {
         temp_env$CUO_sun_PFT_lasthd_ijd = CUO_sun_PFT_hist_ijd[,24/dt_hr]
         temp_env$CUO_sha_PFT_lasthd_ijd = CUO_sha_PFT_hist_ijd[,24/dt_hr]
         temp_env$CUO_can_PFT_lasthd_ijd = CUO_can_PFT_hist_ijd[,24/dt_hr]
+    }
+    if (bucket_active_flag) {
+        temp_env$bucket_nat_state_lasthd_ijd = bucket_nat_state_next
+        temp_env$bucket_nat_ET_day_lasthd_ijd = bucket_nat_ET_next_day
+        temp_env$bucket_crop_state_PFT_lasthd_ijd = bucket_crop_state_next
     }
     
     # Temporary data needed in the crop model
